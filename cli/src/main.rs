@@ -1,10 +1,15 @@
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
-use indicatif::{ProgressBar, ProgressStyle};
+use ddsfile::Dds;
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use md5::Md5;
 use network::{AppInfo, AuthInfo, CryptoKeys, NetworkClient, RequestContext, ServerUrls, prepare_game_start, prepare_time_sync};
 use serde::Deserialize;
@@ -18,6 +23,7 @@ const RESOURCE_DOWNLOAD_RETRIES: usize = 5;
 const DEFAULT_TERMINAL_WIDTH: usize = 100;
 const MIN_PROGRESS_BAR_WIDTH: usize = 20;
 const MAX_PROGRESS_BAR_WIDTH: usize = 80;
+const PROGRESS_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 const MIB: f64 = 1024.0 * 1024.0;
 
 #[derive(Debug, Parser)]
@@ -31,6 +37,8 @@ struct Args {
 enum Command {
     /// Initialize, fetch the file-list index, and download verified resources.
     UpdateResource(UpdateResourceOptions),
+    /// Parse a native .lza archive and save decoded entries.
+    ParseLza(ParseLzaOptions),
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -78,6 +86,15 @@ struct UpdateResourceOptions {
     /// Maximum number of concurrent resource downloads.
     #[arg(long, default_value_t = 32)]
     download_threads: usize,
+}
+
+#[derive(Debug, Clone, Parser)]
+struct ParseLzaOptions {
+    /// Input .lza archive.
+    input: PathBuf,
+
+    /// Output directory for decoded entries.
+    output: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -141,9 +158,72 @@ async fn main() -> Result<()> {
 
     match args.command {
         Command::UpdateResource(options) => update_resource(options).await?,
+        Command::ParseLza(options) => parse_lza(options).await?,
     }
 
     Ok(())
+}
+
+async fn parse_lza(options: ParseLzaOptions) -> Result<()> {
+    let bytes = tokio::fs::read(&options.input).await.with_context(|| format!("failed to read {}", options.input.display()))?;
+    let files = match vfs::decode_lza(&bytes).context("failed to decode lza/lzs file")? {
+        vfs::LzaDecoded::Archive(archive) => vfs::extract_lza(&archive).context("failed to parse lza archive")?,
+        vfs::LzaDecoded::Payload(data) => vec![vfs::LzaExtractedFile {
+            file_type: 0,
+            path: decoded_payload_file_name(&options.input)?,
+            data,
+        }],
+    };
+
+    save_extracted_files(&options.output, &files).await?;
+    println!("parsed lza: entries={}, output={}", files.len(), options.output.display());
+    Ok(())
+}
+
+async fn save_extracted_files(output: &Path, files: &[vfs::LzaExtractedFile]) -> Result<()> {
+    for file in files {
+        let relative_path = extracted_relative_path(Path::new(&file.path));
+        let output_path = safe_join(output, &relative_path)?;
+        let data = if is_dds_compressed_texture_path(Path::new(&file.path)) {
+            decode_dds_texture_to_png(&file.data).with_context(|| format!("failed to convert {} to png", file.path))?
+        } else {
+            file.data.clone()
+        };
+        if let Some(parent) = output_path.parent() {
+            tokio::fs::create_dir_all(parent).await.with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        tokio::fs::write(&output_path, data).await.with_context(|| format!("failed to write {}", output_path.display()))?;
+    }
+
+    Ok(())
+}
+
+fn extracted_relative_path(path: &Path) -> PathBuf {
+    if is_dds_compressed_texture_path(path) { path.with_extension("png") } else { path.to_path_buf() }
+}
+
+fn is_dds_compressed_texture_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "bc1" | "bc2" | "bc3" | "bc4" | "bc5" | "bc6" | "bc7"))
+}
+
+fn decode_dds_texture_to_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut cursor = Cursor::new(bytes);
+    let dds = Dds::read(&mut cursor).context("failed to read dds texture")?;
+    let image = image_dds::image_from_dds(&dds, 0).context("failed to decode dds texture")?;
+
+    let mut output = Cursor::new(Vec::new());
+    image.write_to(&mut output, image::ImageFormat::Png).context("failed to encode png texture")?;
+    Ok(output.into_inner())
+}
+
+fn decoded_payload_file_name(input: &Path) -> Result<String> {
+    let name = input
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow!("input path has no file name: {}", input.display()))?;
+    Ok(name.strip_suffix(".lzs").or_else(|| name.strip_suffix(".lza")).unwrap_or(name).to_owned())
 }
 
 async fn update_resource(options: UpdateResourceOptions) -> Result<()> {
@@ -253,6 +333,7 @@ async fn download_resources(options: &UpdateResourceOptions, index: &ResourceInd
 
     let download_total_bytes = pending_downloads.iter().map(|pending| pending.resource.size.max(0) as u64).sum();
     let progress = download_progress_bar(download_total_bytes)?;
+    let progress_ticker = ProgressTicker::start(progress.clone(), download_total_bytes);
     let client = reqwest::Client::new();
     let concurrency = options.download_threads.max(1);
     let mut downloads = pending_downloads.into_iter();
@@ -272,13 +353,13 @@ async fn download_resources(options: &UpdateResourceOptions, index: &ResourceInd
         }
         summary.downloaded += 1;
         summary.bytes += completed.bytes;
-        progress.set_message(progress_message(progress.position(), download_total_bytes));
-
         if let Some(pending) = downloads.next() {
             spawn_download(&mut tasks, client.clone(), pending, progress.clone());
         }
     }
 
+    progress_ticker.stop();
+    progress.set_message(progress_message(progress.position(), download_total_bytes));
     progress.finish_and_clear();
     Ok(summary)
 }
@@ -354,7 +435,6 @@ async fn download_resource_bytes(client: &reqwest::Client, pending: &PendingDown
                 counted_bytes += chunk.len() as u64;
                 bytes.extend_from_slice(&chunk);
                 progress.inc(chunk.len() as u64);
-                progress.set_message(progress_message(progress.position(), progress.length().unwrap_or_default()));
             }
             Ok(None) => break,
             Err(error) => {
@@ -369,6 +449,7 @@ async fn download_resource_bytes(client: &reqwest::Client, pending: &PendingDown
 
 fn download_progress_bar(total_bytes: u64) -> Result<ProgressBar> {
     let progress = ProgressBar::new(total_bytes);
+    progress.set_draw_target(ProgressDrawTarget::stderr_with_hz(2));
     let bar_width = progress_bar_width();
     let template = format!("{{spinner:.green}} [{{elapsed_precise}}] [{{bar:{bar_width}.cyan/blue}}] {{msg}} @ {{binary_bytes_per_sec}}");
     progress.set_style(ProgressStyle::with_template(&template)?.progress_chars("#>-"));
@@ -383,11 +464,38 @@ fn progress_bar_width() -> usize {
 
 fn progress_message(downloaded_bytes: u64, total_bytes: u64) -> String {
     let remaining_bytes = total_bytes.saturating_sub(downloaded_bytes);
-    format!("{:.2} MiB / {:.2} MiB remaining", bytes_to_mib(downloaded_bytes), bytes_to_mib(remaining_bytes))
+    format!("{:.2} MiB / {:.2} MiB", bytes_to_mib(downloaded_bytes), bytes_to_mib(remaining_bytes))
 }
 
 fn bytes_to_mib(bytes: u64) -> f64 {
     bytes as f64 / MIB
+}
+
+struct ProgressTicker {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ProgressTicker {
+    fn start(progress: ProgressBar, total_bytes: u64) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !thread_stop.load(Ordering::Relaxed) {
+                progress.set_message(progress_message(progress.position(), total_bytes));
+                thread::sleep(PROGRESS_REFRESH_INTERVAL);
+            }
+        });
+
+        Self { stop, handle: Some(handle) }
+    }
+
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 async fn load_savedata_dl(output: &Path) -> Result<SaveDataDownloadList> {
@@ -643,7 +751,10 @@ fn resource_output_path(output: &Path, resource: &FileInfo) -> Result<PathBuf> {
 }
 
 fn safe_join(root: &Path, relative: &Path) -> Result<PathBuf> {
-    if relative.is_absolute() || relative.components().any(|component| matches!(component, std::path::Component::ParentDir)) {
+    if relative
+        .components()
+        .any(|component| matches!(component, std::path::Component::Prefix(_) | std::path::Component::RootDir | std::path::Component::ParentDir))
+    {
         bail!("resource path contains parent directory: {}", relative.display());
     }
 

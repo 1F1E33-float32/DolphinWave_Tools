@@ -14,6 +14,9 @@ base64 = "0.22"
 cbc = { version = "0.1", features = ["alloc"] }
 clap = { version = "4", features = ["derive", "env"] }
 hmac = "0.12"
+ddsfile = "0.5"
+image = { version = "0.25", default-features = false, features = ["png"] }
+image_dds = { version = "0.7", features = ["ddsfile", "image"] }
 indicatif = "0.17"
 md5 = { package = "md-5", version = "0.10" }
 rand = "0.8"

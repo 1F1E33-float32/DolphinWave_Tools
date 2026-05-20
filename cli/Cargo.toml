@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+ddsfile.workspace = true
+image.workspace = true
+image_dds.workspace = true
 indicatif.workspace = true
 md5.workspace = true
 network = { path = "../network" }
